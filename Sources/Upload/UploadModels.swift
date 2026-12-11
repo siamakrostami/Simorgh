@@ -62,6 +62,9 @@ public struct UploadRawBody: Sendable, Equatable {
 /// it keeps large files out of memory.
 public struct UploadRequest: Sendable {
     /// Stable job id. Also used as the task description, so it survives an app relaunch.
+    ///
+    /// The body file, the job record and the task are all keyed by it, so give every upload attempt its own
+    /// id. A start whose id is still in use by another upload of this process waits for that upload.
     public let id: String
     /// URL, method and headers. The body is built from the parts below, or from `rawBody`.
     public var urlRequest: URLRequest
@@ -77,6 +80,16 @@ public struct UploadRequest: Sendable {
     /// `PUT` answers `200 OK` with no body), `false` for a multipart upload, where the server is expected
     /// to answer with a body. Set it to override either default. `204 No Content` succeeds in every case.
     public var acceptsEmptyResponseBody: Bool?
+    /// The `URLSessionTask.priority` of the transfer, from `0.0` to `1.0`. `nil` (the default) leaves
+    /// URLSession's default, `URLSessionTask.defaultPriority` (`0.5`).
+    ///
+    /// `URLSessionTask.highPriority` is `0.75` and `URLSessionTask.lowPriority` is `0.25`. Any value in the
+    /// range is allowed, `1.0` included. A value outside it is clamped, and `.nan` counts as `nil`. The
+    /// priority is a hint to the system for ordering this session's transfers, not a guarantee.
+    ///
+    /// It is set on the task when the upload starts and is not stored with the job: the manager creates a
+    /// task once and never again after a relaunch.
+    public var priority: Float?
 
     public init(
         id: String = UUID().uuidString,
@@ -85,7 +98,8 @@ public struct UploadRequest: Sendable {
         fileParts: [UploadFilePart] = [],
         rawBody: UploadRawBody? = nil,
         metadata: [String: String] = [:],
-        acceptsEmptyResponseBody: Bool? = nil
+        acceptsEmptyResponseBody: Bool? = nil,
+        priority: Float? = nil
     ) {
         self.id = id
         self.urlRequest = urlRequest
@@ -94,11 +108,18 @@ public struct UploadRequest: Sendable {
         self.rawBody = rawBody
         self.metadata = metadata
         self.acceptsEmptyResponseBody = acceptsEmptyResponseBody
+        self.priority = priority
     }
 
     /// The empty-body rule this request is evaluated with: the explicit value, or the default for its body.
     var resolvedAcceptsEmptyResponseBody: Bool {
         acceptsEmptyResponseBody ?? (rawBody != nil)
+    }
+
+    /// The priority to set on the task: `priority` clamped to `0...1`, or `nil` to keep URLSession's default.
+    var resolvedPriority: Float? {
+        guard let priority, !priority.isNaN else { return nil }
+        return min(max(priority, 0), 1)
     }
 }
 
@@ -271,12 +292,67 @@ public struct PersistedUploadResult: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Task state
+
+/// A snapshot of one task the background session still has (`UploadManager.liveTaskStates()`).
+///
+/// For diagnostics: it shows what URLSession is doing with an upload, also one started before a relaunch.
+public struct UploadTaskState: Sendable, Equatable {
+    /// The job id (the task's `taskDescription`).
+    public let id: String
+    /// `.running`, `.suspended`, `.canceling` or `.completed`. A running task is not always sending: the
+    /// system may hold it back, or it may be waiting for a network.
+    public let state: URLSessionTask.State
+    /// Body bytes sent so far.
+    public let countOfBytesSent: Int64
+    /// Body bytes the task has to send. `0` until URLSession knows the size.
+    public let countOfBytesExpectedToSend: Int64
+    /// Whether URLSession reported the task as waiting for a network connection and it has not sent a byte
+    /// or finished since.
+    ///
+    /// URLSession reports this only for sessions that are not background sessions. A real background
+    /// session always waits for connectivity and never calls
+    /// `urlSession(_:taskIsWaitingForConnectivity:)`, so for its tasks this stays `false`. There, a
+    /// `.running` task whose `countOfBytesSent` does not grow is the sign of a task that is waiting.
+    public let isWaitingForConnectivity: Bool
+    /// The task's `URLSessionTask.priority` (`UploadRequest.priority`, or `0.5` when none was set).
+    public let priority: Float
+
+    public init(
+        id: String,
+        state: URLSessionTask.State,
+        countOfBytesSent: Int64,
+        countOfBytesExpectedToSend: Int64,
+        isWaitingForConnectivity: Bool,
+        priority: Float = URLSessionTask.defaultPriority
+    ) {
+        self.id = id
+        self.state = state
+        self.countOfBytesSent = countOfBytesSent
+        self.countOfBytesExpectedToSend = countOfBytesExpectedToSend
+        self.isWaitingForConnectivity = isWaitingForConnectivity
+        self.priority = priority
+    }
+
+    /// `state` as a word for logs: `running`, `suspended`, `canceling` or `completed`.
+    public var stateName: String {
+        switch state {
+        case .running: return "running"
+        case .suspended: return "suspended"
+        case .canceling: return "canceling"
+        case .completed: return "completed"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
 // MARK: - Config
 
 public struct UploadManagerConfig: Sendable {
     /// Identifier of the background `URLSession`. `nil` disables background uploads.
     public var backgroundSessionIdentifier: String?
-    /// Where multipart body files (and the default job/result stores) live.
+    /// Where multipart body files (and the default job/result stores) live. Give every manager its own
+    /// directory: a manager removes the body files in it that belong to none of its uploads.
     public var storageDirectory: URL
     public var allowsCellularAccess: Bool
     /// Per-request idle limit (also used for the foreground session).
@@ -289,6 +365,16 @@ public struct UploadManagerConfig: Sendable {
     public var logLevel: LogLevel
     /// Test hook: custom `URLProtocol` classes for the foreground session.
     public var foregroundProtocolClasses: [AnyClass]?
+    /// How many background uploads may be in the session at once. `1` (the default) runs one upload at a
+    /// time. A value below `1` counts as `1`.
+    ///
+    /// With a larger value `startBackground` hands up to this many transfers to the background session and
+    /// only waits when that many are already live, so the system can run them while the app is suspended.
+    /// It is an upper bound: the system decides how many transfers of a background session really run in
+    /// parallel. The session's `httpMaximumConnectionsPerHost` is raised to this value when it is lower.
+    ///
+    /// A foreground upload (`uploadForeground`) still runs alone, whatever this value is.
+    public var maximumConcurrentUploads: Int
 
     public init(
         backgroundSessionIdentifier: String? = nil,
@@ -299,7 +385,8 @@ public struct UploadManagerConfig: Sendable {
         foregroundTimeoutIntervalForResource: TimeInterval = 60 * 60,
         waitsForConnectivity: Bool = true,
         logLevel: LogLevel = .none,
-        foregroundProtocolClasses: [AnyClass]? = nil
+        foregroundProtocolClasses: [AnyClass]? = nil,
+        maximumConcurrentUploads: Int = 1
     ) {
         self.backgroundSessionIdentifier = backgroundSessionIdentifier
         self.storageDirectory = storageDirectory
@@ -310,5 +397,11 @@ public struct UploadManagerConfig: Sendable {
         self.waitsForConnectivity = waitsForConnectivity
         self.logLevel = logLevel
         self.foregroundProtocolClasses = foregroundProtocolClasses
+        self.maximumConcurrentUploads = maximumConcurrentUploads
+    }
+
+    /// The number of upload slots: `maximumConcurrentUploads`, at least `1`.
+    var uploadSlotCount: Int {
+        max(1, maximumConcurrentUploads)
     }
 }

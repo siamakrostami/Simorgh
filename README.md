@@ -388,7 +388,7 @@ being suspended.
 |---|---|---|
 | Body | in-memory `Data` | multipart body streamed to disk, sent with `uploadTask(fromFile:)` |
 | Session | per call, default | background session (survives suspension and relaunch) and foreground session |
-| Concurrency | any | one upload at a time, a second waits |
+| Concurrency | any | one upload at a time by default, or up to `maximumConcurrentUploads` background uploads |
 | Result after relaunch | no | persisted jobs and unacknowledged results |
 
 ```swift
@@ -435,6 +435,76 @@ let request = UploadRequest(
 try await manager.startBackground(request)
 ```
 
+### Concurrent uploads and priority
+
+By default the manager runs one upload at a time, and a second `startBackground` waits for the first.
+Set `maximumConcurrentUploads` to hand several transfers to the background session at once, for example
+every file of one import. The system can then run them while the app is suspended.
+
+```swift
+let manager = UploadManager(config: UploadManagerConfig(
+    backgroundSessionIdentifier: "com.example.upload",
+    storageDirectory: uploadsDirectory,
+    maximumConcurrentUploads: 6                      // default 1
+))
+
+for file in cameraFiles {
+    var put = URLRequest(url: file.presignedURL)
+    put.httpMethod = "PUT"
+    try await manager.startBackground(UploadRequest(
+        urlRequest: put,
+        rawBody: UploadRawBody(fileURL: file.url, contentType: "video/mp4"),
+        metadata: ["camera": file.camera],
+        priority: URLSessionTask.highPriority        // 0.75. Any value from 0.0 to 1.0 is allowed.
+    ))
+}
+```
+
+- `startBackground` returns once its task runs. It waits only while `maximumConcurrentUploads`
+  background tasks are live (running or suspended). While it waits it checks every 250 ms, and it throws
+  `CancellationError` when the calling `Task` is cancelled.
+- The value is an upper bound. The system decides how many transfers of a background session run in
+  parallel, above all while the app is suspended.
+- The background session's `httpMaximumConnectionsPerHost` is raised to the value when it is lower. The
+  system default is 4 on iOS and 6 on macOS.
+- A foreground upload (`uploadForeground`) still runs alone. It waits until no background task is live,
+  and a background start waits while it runs.
+- Give every upload attempt its own `id`. The body file, the job record and the task are keyed by it.
+- `UploadRequest.priority` becomes the task's `URLSessionTask.priority`. `nil` keeps URLSession's
+  default of `0.5`. It is a hint to the system, not a guarantee.
+
+### Diagnostics
+
+`liveTaskStates()` shows what URLSession is doing with each task the background session still has,
+including tasks started before a relaunch:
+
+```swift
+for task in await manager.liveTaskStates() {
+    print(task.id, task.stateName, task.countOfBytesSent, "/", task.countOfBytesExpectedToSend, task.priority)
+}
+```
+
+Each `UploadTaskState` has the job id, the `URLSessionTask.State` (`running`, `suspended`, `canceling`,
+`completed`), the bytes sent and expected, the priority and `isWaitingForConnectivity`. URLSession
+reports a task as waiting for connectivity only in a session that is not a background session, so for
+a real background session that flag stays `false`. A `running` task whose `countOfBytesSent` does not
+grow is the sign there. A start that still waits for an upload slot has no task yet and is not listed.
+
+### Body files
+
+A background start writes its body to `<job id>.multipart` in `storageDirectory`. For a raw body that
+is a copy of the whole file. The file is removed when the job finishes, is cancelled or is abandoned.
+A start that was interrupted by the app being terminated can leave its file behind, so the manager
+deletes the body files that belong to no upload. A file is kept when a job is stored for its id, when
+the session has a task for it, or while a start is using it. The manager does this when it creates the
+background session and in `reattachBackgroundSession()`. Call `removeOrphanBodyFiles(keeping:)` to do
+it at another time. Give every manager its own `storageDirectory`.
+
+Leave the body file of a start that still waits for its slot in place. When the file is gone by the
+time the slot is free, `startBackground` throws `UploadFailure.invalidRequest`.
+
+### App delegate and other controls
+
 AppDelegate wiring for background uploads:
 
 ```swift
@@ -445,7 +515,10 @@ func application(_ app: UIApplication, handleEventsForBackgroundURLSession ident
 ```
 
 Other controls: `cancelJobs(matching:)` (replace a job, its result is not reported), `cancelAll()`,
-`activeJobIds()`, `bytesSent(id:)`, `setProgressHandler(id:handler:)`, `pendingJobs()`, `abandon(id:)`.
+`activeJobIds()`, `bytesSent(id:)`, `liveTaskStates()`, `setProgressHandler(id:handler:)`, `pendingJobs()`,
+`abandon(id:)`, `removeOrphanBodyFiles(keeping:)`. `cancelJobs`, `cancelAll` and `abandon` also stop a
+background start that is still waiting for an upload slot: its `startBackground` call throws
+`CancellationError`.
 Provide your own `UploadJobStore` / `UploadResultStore` to keep jobs and results somewhere else than the
 default JSON files.
 

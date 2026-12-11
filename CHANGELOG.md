@@ -4,6 +4,58 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] - 2026-12-11
+
+### Added
+- **Concurrent background uploads:** `UploadManagerConfig.maximumConcurrentUploads` (`Int`,
+  default `1`). With a value above `1`, `startBackground` hands up to that many transfers to
+  the background session and waits only while that many are live, so the system can run them
+  while the app is suspended. The default keeps one upload at a time. The background session's
+  `httpMaximumConnectionsPerHost` is raised to the value when it is lower. A foreground upload
+  still runs alone.
+- **Task priority:** `UploadRequest.priority` (`Float?`) is set as the task's
+  `URLSessionTask.priority` when the upload starts, in both sessions. `nil`, the default, keeps
+  URLSession's `0.5`. `URLSessionTask.highPriority` is `0.75`, and `1.0` is allowed. A value
+  outside `0...1` is clamped. The priority is not stored in `UploadJob`: the manager sets it
+  once, when it creates the task.
+- **Upload diagnostics:** `UploadManager.liveTaskStates()` returns one `UploadTaskState` for
+  each task the background session still has. It holds the job id, the `URLSessionTask.State`,
+  `countOfBytesSent`, `countOfBytesExpectedToSend`, `priority` and `isWaitingForConnectivity`.
+  URLSession reports a task as waiting for connectivity only in a session that is not a
+  background session, so for a real background session that flag stays `false`.
+- `UploadManager.removeOrphanBodyFiles(keeping:)` deletes the body files in `storageDirectory`
+  that belong to no upload, and returns their job ids.
+
+### Fixed
+- **Leftover body files:** a background start writes its body file first, then waits for an
+  upload slot, and stores its job only after the wait. When the app was terminated during the
+  wait, `<job id>.multipart` stayed in `storageDirectory` for good. For a raw body that file is
+  a copy of the whole upload. The manager now deletes the body files that belong to no upload.
+  A file is kept when a job is stored for its id, when the session has a task for it, or while
+  a start is using it. The manager does this when it creates the background session and in
+  `reattachBackgroundSession()`.
+- **Cancelling a start that waits:** `cancelJobs(matching:)` and `cancelAll()` did not reach a
+  background start that was still waiting for a slot, because it has no job record yet. It
+  started later anyway. They now cancel it, and so does `abandon(id:)`: its `startBackground`
+  call throws `CancellationError`, its body file is removed and no result is reported.
+- **Crash on a missing body file:** a background session raises an Objective-C exception for
+  an upload task whose file cannot be read. That happened when the body file of a start was
+  deleted while the start waited for its slot, for example by `abandon(id:)`. `startBackground`
+  now throws `UploadFailure.invalidRequest` when the file is gone, and `abandon(id:)` leaves
+  the file to the start it cancels.
+- **Background session created twice:** several first uses of a manager at the same moment,
+  for example six `startBackground` calls in parallel, could each create the background
+  session. Each session is now created once.
+- **Job id with a path separator:** an id such as `../x` put the body file outside
+  `storageDirectory`. `startBackground` and `uploadForeground` now throw `.invalidRequest` for
+  an id that contains `/`.
+- **Two starts with one id:** a start whose id was still in use by a running upload replaced
+  that upload's body file. It now waits for that upload before it writes its body.
+
+### Docs
+- The README covers concurrent uploads, task priority, `liveTaskStates()` and the body file
+  cleanup.
+
 ## [3.0.1] - 2026-12-11
 
 ### Fixed

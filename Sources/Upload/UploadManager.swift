@@ -12,10 +12,14 @@ import Foundation
 ///
 /// ## Features
 /// - Background session (`startBackground`) and foreground session (`uploadForeground`)
-/// - One upload at a time (a new one waits for the running one)
+/// - One upload at a time by default (a new one waits for the running one), or up to
+///   `UploadManagerConfig.maximumConcurrentUploads` background uploads at once
+/// - Task priority per upload (`UploadRequest.priority`)
 /// - Persisted jobs (`UploadJobStore`) and unacknowledged results (`UploadResultStore`)
 /// - Cancel-and-replace without reporting the replaced job
-/// - Progress observers, active job queries, request/response logging through `URLSessionLogger`
+/// - Progress observers, active job queries, task diagnostics (`liveTaskStates`), request/response
+///   logging through `URLSessionLogger`
+/// - Body files that belong to no upload are removed (`removeOrphanBodyFiles`)
 ///
 /// ## Typical use
 /// ```swift
@@ -32,13 +36,56 @@ import Foundation
 /// ```
 public final class UploadManager: NSObject, @unchecked Sendable {
 
+    // MARK: Types
+
+    /// A background start that has not been handed to URLSession yet: it is writing its body file or
+    /// waiting for an upload slot. It has no job record and no task, so only this entry knows about it.
+    private struct PendingStart {
+        let metadata: [String: String]
+        /// Set by `cancelJobs`, `cancelAll` and `abandon`. The start then throws `CancellationError`.
+        var isCancelled = false
+    }
+
+    /// An upload slot held by an upload of this process, from the moment its start may go ahead until
+    /// its task has completed.
+    private struct Slot {
+        let isForeground: Bool
+        /// The background task, once it exists. URLSession does not list a task the moment it is
+        /// created, so this is how a cancel reaches a task that has only just been started.
+        var task: URLSessionTask?
+    }
+
+    private enum SlotClaim {
+        case claimed
+        case busy
+        case cancelled
+    }
+
+    /// The background tasks that count against the upload slots: the running and the suspended ones.
+    private struct LiveTasks: Sendable {
+        var count = 0
+        var ids: Set<String> = []
+    }
+
     // MARK: Properties
 
     public let config: UploadManagerConfig
 
+    /// The extension of a job's body file in `storageDirectory`.
+    static let bodyFileExtension = "multipart"
+    /// Nanoseconds a start sleeps between two looks at the upload slots.
+    static let defaultSlotPollInterval: UInt64 = 250_000_000
+    private static let standInSessionDescription = "simorgh.upload.background-stand-in"
+
     private let jobStore: UploadJobStore
     private let resultStore: UploadResultStore
     private let lock = NSLock()
+    /// Guards the creation of the two sessions, so that concurrent first uses create each of them once.
+    private let sessionLock = NSLock()
+    /// Test hook: when set, the background code path runs on a session made from this configuration
+    /// instead of a real background session.
+    private let backgroundSessionStandIn: URLSessionConfiguration?
+    private let slotPollInterval: UInt64
 
     private var finishHandler: (@Sendable (UploadResult) -> Void)?
     private var waitingForConnectivityHandler: (@Sendable (String?) -> Void)?
@@ -50,22 +97,56 @@ public final class UploadManager: NSObject, @unchecked Sendable {
     /// Jobs cancelled because a replacement is starting. Their completion is not reported.
     private var replacedJobIds: Set<String> = []
     private var responseBuffers: [Int: Data] = [:]
-    /// The one upload allowed to run. A second start waits until it finishes.
-    private var slotOwner: String?
+    /// The background starts of this process that have no task yet, by job id. An id stays here from
+    /// before its body file is written until the task exists or the start gave up.
+    private var pendingStarts: [String: PendingStart] = [:]
+    /// The uploads of this process that hold an upload slot, by job id. At most
+    /// `UploadManagerConfig.maximumConcurrentUploads` background uploads, or one foreground upload.
+    private var slots: [String: Slot] = [:]
+    /// Background tasks made for a start that was cancelled before the task ran. Their completion is
+    /// ignored: the start has cleaned up after itself.
+    private var discardedTaskIdentifiers: Set<Int> = []
+    /// Background tasks URLSession reported as waiting for connectivity, by job id.
+    private var waitingForConnectivityIds: Set<String> = []
 
-    private lazy var backgroundSession: URLSession? = {
-        guard let identifier = config.backgroundSessionIdentifier else { return nil }
-        let sessionConfig = URLSessionConfiguration.background(withIdentifier: identifier)
-        sessionConfig.isDiscretionary = false
-        sessionConfig.sessionSendsLaunchEvents = true
-        sessionConfig.allowsCellularAccess = config.allowsCellularAccess
-        sessionConfig.timeoutIntervalForRequest = config.timeoutIntervalForRequest
-        sessionConfig.timeoutIntervalForResource = config.backgroundTimeoutIntervalForResource
-        sessionConfig.waitsForConnectivity = config.waitsForConnectivity
-        return URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
-    }()
+    private var createdBackgroundSession: URLSession?
+    private var createdForegroundSession: URLSession?
 
-    private lazy var foregroundSession: URLSession = {
+    /// Whether an upload of this process is starting or holds an upload slot. Internal, for tests that
+    /// wait until the manager has nothing in flight.
+    var hasUploadsInFlight: Bool {
+        withLock { !pendingStarts.isEmpty || !slots.isEmpty }
+    }
+
+    /// The background session, created on first use. `nil` when background uploads are disabled.
+    /// Internal so that tests can reach its tasks.
+    var backgroundSession: URLSession? {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let session = createdBackgroundSession { return session }
+        let session: URLSession
+        if let standIn = backgroundSessionStandIn {
+            session = URLSession(configuration: standIn, delegate: self, delegateQueue: nil)
+            session.sessionDescription = Self.standInSessionDescription
+        } else if let identifier = config.backgroundSessionIdentifier {
+            session = URLSession(
+                configuration: Self.backgroundSessionConfiguration(identifier: identifier, config: config),
+                delegate: self,
+                delegateQueue: nil
+            )
+        } else {
+            return nil
+        }
+        createdBackgroundSession = session
+        // Body files left behind by an earlier run of the app are found now that its tasks are known.
+        sweepOrphanBodyFiles(using: session)
+        return session
+    }
+
+    private var foregroundSession: URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let session = createdForegroundSession { return session }
         let sessionConfig = URLSessionConfiguration.default
         sessionConfig.allowsCellularAccess = config.allowsCellularAccess
         sessionConfig.timeoutIntervalForRequest = config.timeoutIntervalForRequest
@@ -73,8 +154,33 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         if let classes = config.foregroundProtocolClasses {
             sessionConfig.protocolClasses = classes
         }
-        return URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
-    }()
+        let session = URLSession(configuration: sessionConfig, delegate: self, delegateQueue: nil)
+        createdForegroundSession = session
+        return session
+    }
+
+    /// The configuration of the background session. Internal so that tests can check it without creating
+    /// a background session.
+    static func backgroundSessionConfiguration(
+        identifier: String,
+        config: UploadManagerConfig
+    ) -> URLSessionConfiguration {
+        let sessionConfig = URLSessionConfiguration.background(withIdentifier: identifier)
+        sessionConfig.isDiscretionary = false
+        sessionConfig.sessionSendsLaunchEvents = true
+        sessionConfig.allowsCellularAccess = config.allowsCellularAccess
+        sessionConfig.timeoutIntervalForRequest = config.timeoutIntervalForRequest
+        sessionConfig.timeoutIntervalForResource = config.backgroundTimeoutIntervalForResource
+        sessionConfig.waitsForConnectivity = config.waitsForConnectivity
+        if config.uploadSlotCount > 1 {
+            // Uploads to one host (an S3 bucket) each need a connection of their own.
+            sessionConfig.httpMaximumConnectionsPerHost = max(
+                config.uploadSlotCount,
+                sessionConfig.httpMaximumConnectionsPerHost
+            )
+        }
+        return sessionConfig
+    }
 
     // MARK: Init
 
@@ -86,6 +192,28 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         self.config = config
         self.jobStore = jobStore ?? FileUploadJobStore(directory: config.storageDirectory)
         self.resultStore = resultStore ?? FileUploadResultStore(directory: config.storageDirectory)
+        self.backgroundSessionStandIn = nil
+        self.slotPollInterval = Self.defaultSlotPollInterval
+        super.init()
+    }
+
+    /// Test hook: a manager whose background code path (`startBackground`, the upload slots, the finish
+    /// handler) runs on a session made from `backgroundSessionStandIn`, for example an ephemeral
+    /// configuration with `URLProtocol` classes. A real background session takes no `URLProtocol` and
+    /// needs the system's transfer daemon, so it cannot run in a unit test. `slotPollInterval` lets a test
+    /// look at the upload slots more often than every 250 ms.
+    init(
+        config: UploadManagerConfig,
+        jobStore: UploadJobStore? = nil,
+        resultStore: UploadResultStore? = nil,
+        backgroundSessionStandIn: URLSessionConfiguration,
+        slotPollInterval: UInt64 = UploadManager.defaultSlotPollInterval
+    ) {
+        self.config = config
+        self.jobStore = jobStore ?? FileUploadJobStore(directory: config.storageDirectory)
+        self.resultStore = resultStore ?? FileUploadResultStore(directory: config.storageDirectory)
+        self.backgroundSessionStandIn = backgroundSessionStandIn
+        self.slotPollInterval = slotPollInterval
         super.init()
     }
 
@@ -130,9 +258,15 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         withLock { backgroundCompletionHandler = handler }
     }
 
-    /// Re-creates the background session so iOS can deliver pending events to the delegate.
+    /// Re-creates the background session so iOS can deliver pending events to the delegate, and removes
+    /// the body files that belong to no upload (see `removeOrphanBodyFiles(keeping:)`).
     public func reattachBackgroundSession() {
-        backgroundSession?.getAllTasks { _ in }
+        sessionLock.lock()
+        let existed = createdBackgroundSession != nil
+        sessionLock.unlock()
+        // Creating the session already looks for orphan body files.
+        guard let session = backgroundSession, existed else { return }
+        sweepOrphanBodyFiles(using: session)
     }
 
     /// Convenience for the AppDelegate callback. Returns `false` when `identifier` is not this manager's.
@@ -159,7 +293,7 @@ public final class UploadManager: NSObject, @unchecked Sendable {
 
     /// Where a job's multipart body is kept inside `storageDirectory`.
     public func bodyFileURL(forJobId id: String) -> URL {
-        config.storageDirectory.appendingPathComponent("\(id).multipart", isDirectory: false)
+        config.storageDirectory.appendingPathComponent("\(id).\(Self.bodyFileExtension)", isDirectory: false)
     }
 
     /// Observes byte progress of a background upload while the app is in the foreground.
@@ -202,32 +336,148 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         }
     }
 
+    /// What URLSession is doing with each task the background session still has, oldest task first.
+    ///
+    /// A diagnostic: it tells a task that is sending from one the system holds back, and shows the
+    /// transfers started before a relaunch. A start that is still waiting for an upload slot has no task
+    /// yet and is not listed. Empty when background uploads are disabled.
+    public func liveTaskStates() async -> [UploadTaskState] {
+        guard let session = backgroundSession else { return [] }
+        return await withCheckedContinuation { continuation in
+            session.getAllTasks { tasks in
+                let waiting = self.withLock { self.waitingForConnectivityIds }
+                let states = tasks
+                    .sorted { $0.taskIdentifier < $1.taskIdentifier }
+                    .compactMap { task -> UploadTaskState? in
+                        guard let id = task.taskDescription else { return nil }
+                        return UploadTaskState(
+                            id: id,
+                            state: task.state,
+                            countOfBytesSent: task.countOfBytesSent,
+                            countOfBytesExpectedToSend: task.countOfBytesExpectedToSend,
+                            isWaitingForConnectivity: waiting.contains(id),
+                            priority: task.priority
+                        )
+                    }
+                continuation.resume(returning: states)
+            }
+        }
+    }
+
+    // MARK: Body files
+
+    /// Deletes the body files in `storageDirectory` that belong to no upload, and returns their job ids.
+    ///
+    /// A body file (`<job id>.multipart`) is an orphan when no job is stored for its id, the background
+    /// session has no task for it, and no start of this process is using it. That is what a start leaves
+    /// behind when the app is terminated while it waits for an upload slot. For a raw body the file is a
+    /// copy of the whole upload.
+    ///
+    /// The manager does this on its own when it creates the background session and in
+    /// `reattachBackgroundSession()`. Call it to clean up at another time.
+    ///
+    /// - Parameter ids: Job ids whose body file is kept whatever the manager knows about them.
+    @discardableResult
+    public func removeOrphanBodyFiles(keeping ids: Set<String> = []) async -> [String] {
+        let live = await activeJobIds()
+        return deleteOrphanBodyFiles(keeping: ids.union(live))
+    }
+
+    /// Removes the orphan body files once the session has listed its tasks.
+    private func sweepOrphanBodyFiles(using session: URLSession) {
+        session.getAllTasks { tasks in
+            self.deleteOrphanBodyFiles(keeping: Set(tasks.compactMap(\.taskDescription)))
+        }
+    }
+
+    /// - Parameter kept: Ids that keep their body file: the session's tasks and the caller's own list.
+    @discardableResult
+    private func deleteOrphanBodyFiles(keeping kept: Set<String>) -> [String] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: config.storageDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        )) ?? []
+        let bodyFiles = files.filter { file in
+            file.pathExtension == Self.bodyFileExtension
+                && (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        }
+        guard !bodyFiles.isEmpty else { return [] }
+        let stored = Set(jobStore.loadJobs().map(\.id))
+        var removed: [String] = []
+        for file in bodyFiles {
+            let id = file.deletingPathExtension().lastPathComponent
+            guard !kept.contains(id), !stored.contains(id) else { continue }
+            // Checked and deleted in one step: a start registers itself before it writes its body, so a
+            // file with no pending start and no slot here is not one this process is about to send.
+            let deleted = withLock { () -> Bool in
+                guard pendingStarts[id] == nil, slots[id] == nil else { return false }
+                return (try? FileManager.default.removeItem(at: file)) != nil
+            }
+            if deleted { removed.append(id) }
+        }
+        if !removed.isEmpty {
+            URLSessionLogger.shared.logUploadEvent(
+                "ORPHAN BODY FILES REMOVED",
+                url: config.storageDirectory,
+                detail: "count=\(removed.count)",
+                logLevel: config.logLevel
+            )
+        }
+        return removed.sorted()
+    }
+
     // MARK: Cancel
 
     /// Cancels the background jobs whose metadata matches, so a replacement can be the only job.
     /// The cancelled jobs' results are not reported. Returns their ids.
+    ///
+    /// A matching start that is still waiting for an upload slot is cancelled as well: its
+    /// `startBackground` call throws `CancellationError` and its body file is removed.
     public func cancelJobs(matching predicate: @Sendable ([String: String]) -> Bool) async -> [String] {
-        let jobs = jobStore.loadJobs().filter { predicate($0.metadata) }
-        guard !jobs.isEmpty else { return [] }
-        let ids = Set(jobs.map(\.id))
-        withLock {
-            replacedJobIds.formUnion(ids)
-            for id in ids { progressHandlers.removeValue(forKey: id) }
+        // Starts without a task yet are known only to this process. The stored jobs are read after them,
+        // so a start that gets its task in between is found as a stored job.
+        let waiting = withLock { pendingStarts.mapValues(\.metadata) }
+        let waitingIds = Set(waiting.filter { predicate($0.value) }.keys)
+        let storedIds = Set(jobStore.loadJobs().filter { predicate($0.metadata) }.map(\.id))
+        guard !(waitingIds.isEmpty && storedIds.isEmpty) else { return [] }
+
+        let (stopped, replaced, ownTasks) = withLock { () -> (Set<String>, Set<String>, [URLSessionTask]) in
+            var stopped: Set<String> = []
+            var replaced = storedIds
+            for id in storedIds.union(waitingIds) {
+                if pendingStarts[id] != nil {
+                    // Still starting: it stops on its own and removes what it wrote.
+                    pendingStarts[id]?.isCancelled = true
+                    stopped.insert(id)
+                    replaced.remove(id)
+                } else if slots[id]?.task != nil {
+                    // Its task was made after the stored jobs were read.
+                    replaced.insert(id)
+                }
+            }
+            replacedJobIds.formUnion(replaced)
+            for id in replaced.union(stopped) { progressHandlers.removeValue(forKey: id) }
+            return (stopped, replaced, replaced.compactMap { slots[$0]?.task })
         }
+        ownTasks.forEach { $0.cancel() }
+
+        let cancelled = Array(replaced.union(stopped))
         guard let session = backgroundSession else {
-            for job in jobs { removeJobAndBody(id: job.id) }
-            withLock { replacedJobIds.subtract(ids) }
-            return Array(ids)
+            for id in replaced { removeJobAndBody(id: id) }
+            withLock { replacedJobIds.subtract(replaced) }
+            return cancelled
         }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             session.getAllTasks { tasks in
                 var missing: [String] = []
-                for job in jobs {
-                    if let task = tasks.first(where: { $0.taskDescription == job.id }) {
-                        task.cancel()
-                    } else {
-                        missing.append(job.id)
-                        self.removeJobAndBody(id: job.id)
+                for id in replaced {
+                    let listed = tasks.filter { $0.taskDescription == id }
+                    listed.forEach { $0.cancel() }
+                    // No task in the session, and none of this process whose completion is still to come:
+                    // nothing would ever report this job, so it is dropped here.
+                    if listed.isEmpty, self.withLock({ self.slots[id] == nil }) {
+                        missing.append(id)
+                        self.removeJobAndBody(id: id)
                     }
                 }
                 if !missing.isEmpty {
@@ -236,13 +486,26 @@ public final class UploadManager: NSObject, @unchecked Sendable {
                 continuation.resume()
             }
         }
-        return Array(ids)
+        return cancelled
     }
 
-    /// Drops a job record and its body file when URLSession no longer has a matching task.
+    /// Drops a job record and its body file when URLSession no longer has a matching task. A start with
+    /// this id that is still waiting for an upload slot is cancelled: its `startBackground` call throws
+    /// `CancellationError` and removes the body file.
     public func abandon(id: String) {
-        setProgressHandler(id: id, handler: nil)
-        removeJobAndBody(id: id)
+        let starting = withLock { () -> Bool in
+            progressHandlers.removeValue(forKey: id)
+            guard pendingStarts[id] != nil else { return false }
+            pendingStarts[id]?.isCancelled = true
+            return true
+        }
+        guard starting else {
+            removeJobAndBody(id: id)
+            return
+        }
+        // The start removes its body file itself when it stops. Taking the file away under it would
+        // leave it with a task to create for a file that is gone.
+        jobStore.remove(id: id)
     }
 
     /// Cancels the running foreground uploads. Their `uploadForeground` calls throw `CancellationError`.
@@ -263,9 +526,15 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Cancels foreground and background uploads (logout, 401).
+    /// Cancels foreground and background uploads (logout, 401). Background starts that are still waiting
+    /// for an upload slot are cancelled too: their `startBackground` calls throw `CancellationError`.
     public func cancelAll() {
         cancelForegroundUploads()
+        let ownTasks = withLock { () -> [URLSessionTask] in
+            for id in pendingStarts.keys { pendingStarts[id]?.isCancelled = true }
+            return slots.values.compactMap(\.task)
+        }
+        ownTasks.forEach { $0.cancel() }
         backgroundSession?.getAllTasks { tasks in
             tasks.forEach { $0.cancel() }
         }
@@ -275,42 +544,103 @@ public final class UploadManager: NSObject, @unchecked Sendable {
 
     /// Builds the body, persists the job and starts a background transfer. Returns once the task runs.
     /// The result arrives through the finish handler, also after a relaunch.
+    ///
+    /// The call waits while `UploadManagerConfig.maximumConcurrentUploads` background uploads are already
+    /// live, or a foreground upload is running. Cancelling the calling `Task` while it waits throws
+    /// `CancellationError`, and so does `cancelJobs`, `cancelAll` or `abandon` for this job. Nothing is
+    /// left behind in that case, and no result is reported.
+    ///
+    /// The body file has to stay in place until the task runs. When something else deleted it during the
+    /// wait, the call throws `UploadFailure.invalidRequest`.
     public func startBackground(_ request: UploadRequest) async throws {
         guard let session = backgroundSession else { throw UploadFailure.invalidRequest }
         let (urlRequest, bodyURL) = try await prepareBackgroundStart(request)
+        try commitBackgroundStart(request, urlRequest: urlRequest, bodyURL: bodyURL, session: session)
+    }
+
+    /// Stores the job and hands a prepared start to URLSession. Throws `CancellationError`, leaving
+    /// nothing behind, when the start was cancelled (`cancelJobs`, `cancelAll`, `abandon`) after it got
+    /// its upload slot, and `UploadFailure.invalidRequest` when its body file is gone.
+    func commitBackgroundStart(
+        _ request: UploadRequest,
+        urlRequest: URLRequest,
+        bodyURL: URL,
+        session: URLSession
+    ) throws {
+        // A background session raises an Objective-C exception for an upload task whose file cannot be
+        // read. A body file that was deleted while the start waited for its slot ends the start here.
+        guard FileManager.default.isReadableFile(atPath: bodyURL.path) else {
+            let cancelled = withLock { () -> Bool in
+                let cancelled = pendingStarts.removeValue(forKey: request.id)?.isCancelled ?? false
+                if slots[request.id]?.isForeground == false { slots[request.id] = nil }
+                return cancelled
+            }
+            if cancelled { throw CancellationError() }
+            throw UploadFailure.invalidRequest
+        }
         jobStore.upsert(UploadJob(request: request, bodyFileName: bodyURL.lastPathComponent))
         let task = session.uploadTask(with: urlRequest, fromFile: bodyURL)
         task.taskDescription = request.id
+        if let priority = request.resolvedPriority {
+            task.priority = priority
+        }
+        // The start stops being pending and its task becomes cancellable in one step, so a cancel sees
+        // either a start to stop or a task to cancel.
+        let cancelled = withLock { () -> Bool in
+            let cancelled = pendingStarts.removeValue(forKey: request.id)?.isCancelled ?? false
+            if cancelled {
+                discardedTaskIdentifiers.insert(task.taskIdentifier)
+            } else {
+                slots[request.id]?.task = task
+            }
+            return cancelled
+        }
+        guard !cancelled else {
+            task.cancel()
+            removeJobAndBody(id: request.id)
+            releaseSlot(id: request.id, foreground: false)
+            throw CancellationError()
+        }
         task.resume()
     }
 
-    /// Writes the body file into `storageDirectory` and waits for the upload slot.
+    /// Writes the body file into `storageDirectory` and waits for an upload slot. On return the start
+    /// holds a slot and is still registered as pending, until `commitBackgroundStart` hands it to
+    /// URLSession.
     ///
     /// When the body cannot be written, or the wait is cancelled, the body file is removed again: no job
     /// is stored for it yet, so nothing else would ever delete it. A file that belongs to a stored job
     /// with the same id is left alone.
     func prepareBackgroundStart(_ request: UploadRequest) async throws -> (urlRequest: URLRequest, bodyURL: URL) {
+        guard Self.isSafeJobId(request.id) else { throw UploadFailure.invalidRequest }
+        try await registerPendingStart(request)
         let bodyURL = bodyFileURL(forJobId: request.id)
         try? FileManager.default.createDirectory(at: config.storageDirectory, withIntermediateDirectories: true)
         do {
             let urlRequest = try buildRequest(request, bodyURL: bodyURL)
             URLSessionLogger.shared.logRequest(urlRequest, logLevel: config.logLevel)
-            try await acquireSlot(id: request.id)
+            try await acquireSlot(id: request.id, foreground: false)
             return (urlRequest, bodyURL)
         } catch {
             if job(id: request.id) == nil {
                 try? FileManager.default.removeItem(at: bodyURL)
             }
+            // Last, so the id counts as in use until its body file is gone.
+            withLock { pendingStarts[request.id] = nil }
             throw error
         }
     }
 
     /// Uploads in the foreground session and waits for the result. A failed upload is returned as an
     /// `UploadResult` with `failure` set; only cancellation throws.
+    ///
+    /// A foreground upload runs alone: it waits until no background task is live and no other foreground
+    /// upload runs, and a background start waits while it runs.
     public func uploadForeground(
         _ request: UploadRequest,
         progress: ProgressHandler? = nil
     ) async throws -> UploadResult {
+        guard Self.isSafeJobId(request.id) else { throw UploadFailure.invalidRequest }
         let bodyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("upload-body-\(request.id).multipart", isDirectory: false)
         defer { try? FileManager.default.removeItem(at: bodyURL) }
@@ -318,12 +648,15 @@ public final class UploadManager: NSObject, @unchecked Sendable {
 
         URLSessionLogger.shared.logRequest(urlRequest, logLevel: config.logLevel)
 
-        try await acquireSlot(id: request.id)
+        try await acquireSlot(id: request.id, foreground: true)
         let job = UploadJob(request: request, bodyFileName: nil)
         let session = foregroundSession
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UploadResult, Error>) in
             let task = session.uploadTask(with: urlRequest, fromFile: bodyURL)
             task.taskDescription = request.id
+            if let priority = request.resolvedPriority {
+                task.priority = priority
+            }
             withLock {
                 foregroundContinuations[task.taskIdentifier] = continuation
                 foregroundProgressHandlers[task.taskIdentifier] = progress
@@ -366,42 +699,84 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         return body()
     }
 
+    /// Whether `id` names a body file inside the storage directory. An id with a path separator would
+    /// point somewhere else.
+    private static func isSafeJobId(_ id: String) -> Bool {
+        !id.contains("/")
+    }
+
     private func removeJobAndBody(id: String) {
         jobStore.remove(id: id)
+        guard Self.isSafeJobId(id) else { return }
         try? FileManager.default.removeItem(at: bodyFileURL(forJobId: id))
     }
 
-    /// Takes the single upload slot once no other upload is still running.
-    private func acquireSlot(id: String) async throws {
+    /// Registers `request` as a start in progress before its body file is written, so that the file is
+    /// known to belong to an upload. Waits while another upload of this process still uses the same id.
+    private func registerPendingStart(_ request: UploadRequest) async throws {
         while true {
-            let claimed = withLock { () -> Bool in
-                if let owner = slotOwner, owner != id { return false }
-                slotOwner = id
+            let registered = withLock { () -> Bool in
+                guard pendingStarts[request.id] == nil, slots[request.id] == nil else { return false }
+                pendingStarts[request.id] = PendingStart(metadata: request.metadata)
                 return true
             }
-            if claimed, await liveBackgroundTaskCount() == 0, !foregroundInFlight { return }
-            if claimed {
-                withLock { if slotOwner == id { slotOwner = nil } }
-            }
+            if registered { return }
             if Task.isCancelled { throw CancellationError() }
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            try? await Task.sleep(nanoseconds: slotPollInterval)
         }
     }
 
-    private func releaseSlot(id: String) {
-        withLock { if slotOwner == id { slotOwner = nil } }
+    /// Takes an upload slot, waiting until one is free. The slot is held until the upload's task
+    /// completes (`releaseSlot`), or until its start gives up.
+    private func acquireSlot(id: String, foreground: Bool) async throws {
+        while true {
+            // The tasks are listed first and the slot is claimed under the lock afterwards. A task made
+            // since the listing has a slot of its own by then, so the two together never count too few.
+            let live = await liveBackgroundTasks()
+            switch withLock({ claimSlot(id: id, foreground: foreground, live: live) }) {
+            case .claimed: return
+            case .cancelled: throw CancellationError()
+            case .busy: break
+            }
+            if Task.isCancelled { throw CancellationError() }
+            try? await Task.sleep(nanoseconds: slotPollInterval)
+        }
     }
 
-    private var foregroundInFlight: Bool {
-        withLock { !foregroundJobs.isEmpty }
+    /// Claims a slot for `id` when the rules allow it. Call with the lock held.
+    ///
+    /// - A foreground upload runs alone: no slot is held and no background task is live.
+    /// - A background upload needs a free slot and no foreground upload. The slots in use are the live
+    ///   background tasks plus the slots of this process whose task is not listed as live (not created
+    ///   yet, or cancelled and not completed yet).
+    private func claimSlot(id: String, foreground: Bool, live: LiveTasks) -> SlotClaim {
+        if foreground {
+            guard slots.isEmpty, foregroundJobs.isEmpty, live.count == 0 else { return .busy }
+            slots[id] = Slot(isForeground: true, task: nil)
+            return .claimed
+        }
+        if pendingStarts[id]?.isCancelled == true { return .cancelled }
+        let foregroundRunning = !foregroundJobs.isEmpty || slots.values.contains { $0.isForeground }
+        let unlisted = slots.keys.filter { !live.ids.contains($0) }.count
+        guard !foregroundRunning, live.count + unlisted < config.uploadSlotCount else { return .busy }
+        slots[id] = Slot(isForeground: false, task: nil)
+        return .claimed
     }
 
-    private func liveBackgroundTaskCount() async -> Int {
-        guard let session = backgroundSession else { return 0 }
+    private func releaseSlot(id: String, foreground: Bool) {
+        withLock {
+            if slots[id]?.isForeground == foreground { slots[id] = nil }
+        }
+    }
+
+    private func liveBackgroundTasks() async -> LiveTasks {
+        guard let session = backgroundSession else { return LiveTasks() }
         return await withCheckedContinuation { continuation in
             session.getAllTasks { tasks in
-                let live = tasks.reduce(into: 0) { count, task in
-                    if task.state == .running || task.state == .suspended { count += 1 }
+                var live = LiveTasks()
+                for task in tasks where task.state == .running || task.state == .suspended {
+                    live.count += 1
+                    if let id = task.taskDescription { live.ids.insert(id) }
                 }
                 continuation.resume(returning: live)
             }
@@ -409,6 +784,9 @@ public final class UploadManager: NSObject, @unchecked Sendable {
     }
 
     private func isBackground(_ session: URLSession) -> Bool {
+        if backgroundSessionStandIn != nil {
+            return session.sessionDescription == Self.standInSessionDescription
+        }
         guard let identifier = config.backgroundSessionIdentifier else { return false }
         return session.configuration.identifier == identifier
     }
@@ -429,7 +807,10 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
             : 0
         let handler = withLock { () -> ProgressHandler? in
             if isBackground(session) {
-                return task.taskDescription.flatMap { progressHandlers[$0] }
+                guard let id = task.taskDescription else { return nil }
+                // Bytes are moving, so the task has its connection.
+                waitingForConnectivityIds.remove(id)
+                return progressHandlers[id]
             }
             return foregroundProgressHandlers[task.taskIdentifier]
         }
@@ -443,7 +824,12 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
             detail: task.taskDescription.map { "id=\($0)" },
             logLevel: config.logLevel
         )
-        let handler = withLock { waitingForConnectivityHandler }
+        let handler = withLock { () -> (@Sendable (String?) -> Void)? in
+            if isBackground(session), let id = task.taskDescription {
+                waitingForConnectivityIds.insert(id)
+            }
+            return waitingForConnectivityHandler
+        }
         handler?(task.taskDescription)
     }
 
@@ -456,13 +842,18 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let buffer = withLock { responseBuffers.removeValue(forKey: task.taskIdentifier) }
+        let background = isBackground(session)
+        let (buffer, discarded) = withLock { () -> (Data?, Bool) in
+            let buffer = responseBuffers.removeValue(forKey: task.taskIdentifier)
+            let discarded = background && discardedTaskIdentifiers.remove(task.taskIdentifier) != nil
+            return (buffer, discarded)
+        }
+        // The task of a start that was cancelled before the task ran. That start cleaned up after itself.
+        if discarded { return }
         URLSessionLogger.shared.logResponse(task.response, data: buffer, error: error, logLevel: config.logLevel)
 
         let id = task.taskDescription ?? "unknown"
-        releaseSlot(id: id)
-
-        if isBackground(session) {
+        if background {
             completeBackground(
                 id: id,
                 statusCode: (task.response as? HTTPURLResponse)?.statusCode,
@@ -472,6 +863,7 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
                 error: error
             )
         } else {
+            releaseSlot(id: id, foreground: true)
             completeForeground(id: id, task: task, buffer: buffer, error: error)
         }
     }
@@ -486,8 +878,9 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
         DispatchQueue.main.async { handler?() }
     }
 
-    /// Evaluates and reports a finished background task. Takes the task's values instead of the task, so
-    /// tests can drive a completion (also one that arrives after a relaunch) without a live background task.
+    /// Evaluates and reports a finished background task, and gives up its upload slot. Takes the task's
+    /// values instead of the task, so tests can drive a completion (also one that arrives after a
+    /// relaunch) without a live background task.
     func completeBackground(
         id: String,
         statusCode: Int?,
@@ -497,14 +890,18 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
         error: Error?
     ) {
         let job = jobStore.loadJobs().first { $0.id == id }
+        // The job is over, replaced or not. Its record and body file go first, so the id is still in
+        // use (it holds its slot) until they are gone.
+        removeJobAndBody(id: id)
+        // The slot is given up in the same step that takes the replaced mark: while an upload of this
+        // process holds its slot, `cancelJobs` can rely on this completion to take the mark.
         let replaced = withLock { () -> Bool in
             progressHandlers.removeValue(forKey: id)
+            waitingForConnectivityIds.remove(id)
+            if slots[id]?.isForeground == false { slots[id] = nil }
             return replacedJobIds.remove(id) != nil
         }
-        if replaced {
-            removeJobAndBody(id: id)
-            return
-        }
+        if replaced { return }
 
         let outcome = UploadCompletion.evaluate(
             transportError: error != nil,
@@ -528,7 +925,6 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
             transportError: error
         )
 
-        removeJobAndBody(id: id)
         resultStore.save(PersistedUploadResult(result))
         let handler = withLock { finishHandler }
         handler?(result)
