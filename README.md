@@ -420,6 +420,21 @@ try await manager.startBackground(request)       // returns once the transfer ru
 let result = try await manager.uploadForeground(request) { progress, sent, expected in }
 ```
 
+A raw-body upload sends the bytes of a file as the whole request body, for example a `PUT` to an S3
+presigned URL or a tus `PATCH`. Pass `rawBody` instead of the parts:
+
+```swift
+var put = URLRequest(url: presignedURL)
+put.httpMethod = "PUT"
+
+let request = UploadRequest(
+    urlRequest: put,
+    rawBody: UploadRawBody(fileURL: videoURL, contentType: "video/mp4"),   // sent as Content-Type
+    metadata: ["clip": "front.mp4"]
+)
+try await manager.startBackground(request)
+```
+
 AppDelegate wiring for background uploads:
 
 ```swift
@@ -432,8 +447,19 @@ func application(_ app: UIApplication, handleEventsForBackgroundURLSession ident
 Other controls: `cancelJobs(matching:)` (replace a job, its result is not reported), `cancelAll()`,
 `activeJobIds()`, `bytesSent(id:)`, `setProgressHandler(id:handler:)`, `pendingJobs()`, `abandon(id:)`.
 Provide your own `UploadJobStore` / `UploadResultStore` to keep jobs and results somewhere else than the
-default JSON files. A result counts as a success only when the whole body was sent, the status is 2xx and the
-response body is not empty (`UploadCompletion.evaluate`).
+default JSON files.
+
+A result counts as a success only when the whole body was sent and the status is 2xx
+(`UploadCompletion.evaluate`). The response body decides the rest:
+
+| Upload | 2xx with a body | 2xx with an empty body | `204 No Content` |
+|---|---|---|---|
+| Multipart (`textParts` / `fileParts`) | success | `.missingResponse` | success |
+| Raw body (`rawBody`) | success | success | success |
+
+A raw-body upload accepts an empty body because an S3 presigned `PUT` answers `200 OK` with no body. Set
+`UploadRequest.acceptsEmptyResponseBody` to `true` or `false` to override the default for one request. The
+rule is stored with the job, so it also applies to a background result that arrives after a relaunch.
 
 ---
 

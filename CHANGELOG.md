@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] - 2026-12-11
+
+### Fixed
+- **Raw-body uploads reported as failed:** `UploadManager` treated every 2xx response with an
+  empty body, except `204`, as `.missingResponse`. A `PUT` to an S3 presigned URL answers
+  `200 OK` with no body, so a finished upload came back as a failure. An upload with a
+  `rawBody` now succeeds on any 2xx response, with or without a body. This holds for
+  foreground uploads, background uploads, and background results that arrive after a
+  relaunch. Multipart uploads are unchanged: they still need a response body, except for `204`.
+- **Leftover body file:** `startBackground` left the body file it had written in
+  `storageDirectory` when the body could not be built, or when the call was cancelled while
+  it waited for the running upload. For a raw body that file is a copy of the whole upload.
+  It is now removed.
+
+### Added
+- `UploadRequest.acceptsEmptyResponseBody` (`Bool?`). `nil`, the default, means `true` for a
+  `rawBody` upload and `false` for a multipart upload. Set it to override the default, for
+  example `false` to keep the 3.0.0 rule for a raw body.
+- `UploadJob.acceptsEmptyResponseBody` stores the rule with the job. Jobs stored by 3.0.0
+  still load and keep the 3.0.0 rule.
+- `UploadCompletion.evaluate` has a new `acceptsEmptyResponseBody` parameter. It defaults to
+  `false`, so existing calls behave as before.
+
+### Docs
+- The README shows a raw-body upload and lists when a result counts as a success.
+
 ## [3.0.0] - 2026-11-23
 
 ### Fixed
