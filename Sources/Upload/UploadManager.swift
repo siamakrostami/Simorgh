@@ -277,19 +277,32 @@ public final class UploadManager: NSObject, @unchecked Sendable {
     /// The result arrives through the finish handler, also after a relaunch.
     public func startBackground(_ request: UploadRequest) async throws {
         guard let session = backgroundSession else { throw UploadFailure.invalidRequest }
-        let bodyURL = bodyFileURL(forJobId: request.id)
-        try? FileManager.default.createDirectory(at: config.storageDirectory, withIntermediateDirectories: true)
-        let urlRequest = try buildRequest(request, bodyURL: bodyURL)
-
-        URLSessionLogger.shared.logRequest(urlRequest, logLevel: config.logLevel)
-
-        try await acquireSlot(id: request.id)
-        jobStore.upsert(
-            UploadJob(id: request.id, metadata: request.metadata, bodyFileName: bodyURL.lastPathComponent)
-        )
+        let (urlRequest, bodyURL) = try await prepareBackgroundStart(request)
+        jobStore.upsert(UploadJob(request: request, bodyFileName: bodyURL.lastPathComponent))
         let task = session.uploadTask(with: urlRequest, fromFile: bodyURL)
         task.taskDescription = request.id
         task.resume()
+    }
+
+    /// Writes the body file into `storageDirectory` and waits for the upload slot.
+    ///
+    /// When the body cannot be written, or the wait is cancelled, the body file is removed again: no job
+    /// is stored for it yet, so nothing else would ever delete it. A file that belongs to a stored job
+    /// with the same id is left alone.
+    func prepareBackgroundStart(_ request: UploadRequest) async throws -> (urlRequest: URLRequest, bodyURL: URL) {
+        let bodyURL = bodyFileURL(forJobId: request.id)
+        try? FileManager.default.createDirectory(at: config.storageDirectory, withIntermediateDirectories: true)
+        do {
+            let urlRequest = try buildRequest(request, bodyURL: bodyURL)
+            URLSessionLogger.shared.logRequest(urlRequest, logLevel: config.logLevel)
+            try await acquireSlot(id: request.id)
+            return (urlRequest, bodyURL)
+        } catch {
+            if job(id: request.id) == nil {
+                try? FileManager.default.removeItem(at: bodyURL)
+            }
+            throw error
+        }
     }
 
     /// Uploads in the foreground session and waits for the result. A failed upload is returned as an
@@ -306,7 +319,7 @@ public final class UploadManager: NSObject, @unchecked Sendable {
         URLSessionLogger.shared.logRequest(urlRequest, logLevel: config.logLevel)
 
         try await acquireSlot(id: request.id)
-        let job = UploadJob(id: request.id, metadata: request.metadata, bodyFileName: nil)
+        let job = UploadJob(request: request, bodyFileName: nil)
         let session = foregroundSession
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UploadResult, Error>) in
             let task = session.uploadTask(with: urlRequest, fromFile: bodyURL)
@@ -450,7 +463,14 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
         releaseSlot(id: id)
 
         if isBackground(session) {
-            completeBackground(id: id, task: task, buffer: buffer, error: error)
+            completeBackground(
+                id: id,
+                statusCode: (task.response as? HTTPURLResponse)?.statusCode,
+                responseBody: buffer,
+                bytesSent: task.countOfBytesSent,
+                bytesExpected: task.countOfBytesExpectedToSend,
+                error: error
+            )
         } else {
             completeForeground(id: id, task: task, buffer: buffer, error: error)
         }
@@ -466,7 +486,16 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
         DispatchQueue.main.async { handler?() }
     }
 
-    private func completeBackground(id: String, task: URLSessionTask, buffer: Data?, error: Error?) {
+    /// Evaluates and reports a finished background task. Takes the task's values instead of the task, so
+    /// tests can drive a completion (also one that arrives after a relaunch) without a live background task.
+    func completeBackground(
+        id: String,
+        statusCode: Int?,
+        responseBody: Data?,
+        bytesSent: Int64,
+        bytesExpected: Int64,
+        error: Error?
+    ) {
         let job = jobStore.loadJobs().first { $0.id == id }
         let replaced = withLock { () -> Bool in
             progressHandlers.removeValue(forKey: id)
@@ -477,24 +506,22 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
             return
         }
 
-        let http = task.response as? HTTPURLResponse
-        let bytesSent = task.countOfBytesSent
-        let bytesExpected = task.countOfBytesExpectedToSend
         let outcome = UploadCompletion.evaluate(
             transportError: error != nil,
             transportDescription: error?.localizedDescription ?? "",
-            httpStatusCode: http?.statusCode,
-            responseBody: buffer,
+            httpStatusCode: statusCode,
+            responseBody: responseBody,
             bytesSent: bytesSent,
-            bytesExpected: bytesExpected
+            bytesExpected: bytesExpected,
+            acceptsEmptyResponseBody: job?.acceptsEmptyResponseBody ?? false
         )
         let failure: UploadFailure?
         if case .failure(let reason) = outcome { failure = reason } else { failure = nil }
         let result = UploadResult(
             id: id,
             metadata: job?.metadata ?? [:],
-            statusCode: http?.statusCode,
-            responseBody: buffer,
+            statusCode: statusCode,
+            responseBody: responseBody,
             bytesSent: bytesSent,
             bytesExpected: bytesExpected,
             failure: failure,
@@ -525,7 +552,8 @@ extension UploadManager: URLSessionTaskDelegate, URLSessionDataDelegate {
             httpStatusCode: http?.statusCode,
             responseBody: buffer,
             bytesSent: 0,
-            bytesExpected: 0
+            bytesExpected: 0,
+            acceptsEmptyResponseBody: job?.acceptsEmptyResponseBody ?? false
         )
         let failure: UploadFailure?
         if case .failure(let reason) = outcome { failure = reason } else { failure = nil }

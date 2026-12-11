@@ -65,6 +65,48 @@ final class StubUploadProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+/// Never answers, so an upload stays in flight (and keeps the upload slot) until it is cancelled.
+final class HangingUploadProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) private static var onStart: (@Sendable () -> Void)?
+    private static let lock = NSLock()
+
+    static func setOnStart(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        onStart = handler
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let handler = Self.onStart
+        Self.lock.unlock()
+        handler?()
+    }
+
+    override func stopLoading() {}
+}
+
+/// Collects the results a finish handler receives.
+final class UploadResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [UploadResult] = []
+
+    func append(_ result: UploadResult) {
+        lock.lock()
+        stored.append(result)
+        lock.unlock()
+    }
+
+    var results: [UploadResult] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
 // MARK: - Tests
 
 final class UploadTests: XCTestCase {
@@ -87,14 +129,22 @@ final class UploadTests: XCTestCase {
         return url
     }
 
-    private func makeManager() -> UploadManager {
+    private var storeDirectory: URL {
+        directory.appendingPathComponent("store", isDirectory: true)
+    }
+
+    private func makeManager(protocolClass: AnyClass = StubUploadProtocol.self) -> UploadManager {
         UploadManager(config: UploadManagerConfig(
-            storageDirectory: directory.appendingPathComponent("store", isDirectory: true),
-            foregroundProtocolClasses: [StubUploadProtocol.self]
+            storageDirectory: storeDirectory,
+            foregroundProtocolClasses: [protocolClass]
         ))
     }
 
-    private func makeRequest(file: URL, id: String = UUID().uuidString) -> UploadRequest {
+    private func makeRequest(
+        file: URL,
+        id: String = UUID().uuidString,
+        acceptsEmptyResponseBody: Bool? = nil
+    ) -> UploadRequest {
         var url = URLRequest(url: URL(string: "https://upload.test/api/files")!)
         url.httpMethod = "POST"
         url.setValue("Bearer token", forHTTPHeaderField: "Authorization")
@@ -103,7 +153,25 @@ final class UploadTests: XCTestCase {
             urlRequest: url,
             textParts: [UploadTextPart(name: "checksum", value: "abc123")],
             fileParts: [UploadFilePart(name: "file", fileURL: file, fileName: "day.zip", mimeType: "application/zip")],
-            metadata: ["date": "2026-10-12"]
+            metadata: ["date": "2026-10-12"],
+            acceptsEmptyResponseBody: acceptsEmptyResponseBody
+        )
+    }
+
+    /// A raw-body `PUT`, the shape of an upload to an S3 presigned URL.
+    private func makeRawRequest(
+        file: URL,
+        id: String = UUID().uuidString,
+        acceptsEmptyResponseBody: Bool? = nil
+    ) -> UploadRequest {
+        var url = URLRequest(url: URL(string: "https://bucket.test/clips/clip.mp4")!)
+        url.httpMethod = "PUT"
+        return UploadRequest(
+            id: id,
+            urlRequest: url,
+            rawBody: UploadRawBody(fileURL: file, contentType: "video/mp4"),
+            metadata: ["clip": "clip.mp4"],
+            acceptsEmptyResponseBody: acceptsEmptyResponseBody
         )
     }
 
@@ -322,5 +390,289 @@ final class UploadTests: XCTestCase {
         } catch let failure as UploadFailure {
             XCTAssertEqual(failure, .invalidRequest)
         }
+    }
+
+    // MARK: Empty success body (S3 presigned PUT)
+
+    func testCompletionAcceptsAnEmpty2xxBodyWhenAsked() {
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 200, responseBody: Data(), bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .success(responseBody: Data())
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 200, responseBody: nil, bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .success(responseBody: Data())
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 201, responseBody: nil, bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .success(responseBody: Data())
+        )
+        let body = Data("<ok/>".utf8)
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 200, responseBody: body, bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .success(responseBody: body)
+        )
+    }
+
+    func testCompletionRequiresABodyByDefault() {
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 200, responseBody: nil, bytesSent: 10, bytesExpected: 10),
+            .failure(.missingResponse)
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 200, responseBody: Data(), bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: false),
+            .failure(.missingResponse)
+        )
+    }
+
+    func testCompletionAccepts204WhateverTheEmptyBodyRule() {
+        for accepts in [false, true] {
+            XCTAssertEqual(
+                UploadCompletion.evaluate(transportError: false, httpStatusCode: 204, responseBody: nil, bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: accepts),
+                .success(responseBody: Data())
+            )
+        }
+    }
+
+    func testAcceptingAnEmptyBodyKeepsTheOtherGates() {
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: true, transportDescription: "timed out", httpStatusCode: nil, responseBody: nil, bytesSent: 0, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .failure(.transport("timed out"))
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 200, responseBody: nil, bytesSent: 4, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .failure(.incompleteSend(sent: 4, expected: 10))
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 403, responseBody: nil, bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .failure(.httpStatus(403))
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: 500, responseBody: Data("boom".utf8), bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .failure(.httpStatus(500))
+        )
+        XCTAssertEqual(
+            UploadCompletion.evaluate(transportError: false, httpStatusCode: nil, responseBody: nil, bytesSent: 10, bytesExpected: 10, acceptsEmptyResponseBody: true),
+            .failure(.missingResponse)
+        )
+    }
+
+    func testEmptyBodyRuleDefaultsByBodyKindAndCanBeOverridden() throws {
+        let file = try makeFile("clip.mp4", contents: "VIDEO")
+        XCTAssertTrue(makeRawRequest(file: file).resolvedAcceptsEmptyResponseBody)
+        XCTAssertFalse(makeRequest(file: file).resolvedAcceptsEmptyResponseBody)
+        XCTAssertFalse(makeRawRequest(file: file, acceptsEmptyResponseBody: false).resolvedAcceptsEmptyResponseBody)
+        XCTAssertTrue(makeRequest(file: file, acceptsEmptyResponseBody: true).resolvedAcceptsEmptyResponseBody)
+    }
+
+    func testForegroundRawUploadWithEmpty200BodySucceeds() async throws {
+        StubUploadProtocol.reset(status: 200, body: Data())
+        let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
+
+        let result = try await makeManager().uploadForeground(makeRawRequest(file: file))
+
+        XCTAssertTrue(result.isSuccess)
+        XCTAssertNil(result.failure)
+        XCTAssertEqual(result.statusCode, 200)
+        XCTAssertEqual(result.metadata["clip"], "clip.mp4")
+        let captured = try XCTUnwrap(StubUploadProtocol.captured.first)
+        XCTAssertEqual(captured.method, "PUT")
+        XCTAssertEqual(captured.contentType, "video/mp4")
+        XCTAssertEqual(String(decoding: captured.body, as: UTF8.self), "VIDEO-BYTES")
+    }
+
+    func testForegroundRawUploadCanRequireAResponseBody() async throws {
+        StubUploadProtocol.reset(status: 200, body: Data())
+        let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
+        let request = makeRawRequest(file: file, acceptsEmptyResponseBody: false)
+        let result = try await makeManager().uploadForeground(request)
+        XCTAssertEqual(result.failure, .missingResponse)
+    }
+
+    func testForegroundMultipartUploadCanAcceptAnEmpty200Body() async throws {
+        StubUploadProtocol.reset(status: 200, body: Data())
+        let file = try makeFile("day.zip", contents: "Z")
+        let request = makeRequest(file: file, acceptsEmptyResponseBody: true)
+        let result = try await makeManager().uploadForeground(request)
+        XCTAssertTrue(result.isSuccess)
+        XCTAssertEqual(result.statusCode, 200)
+    }
+
+    func testForegroundRawUploadStillFailsOnAnHTTPError() async throws {
+        let errorBody = Data("<Error><Code>AccessDenied</Code></Error>".utf8)
+        StubUploadProtocol.reset(status: 403, body: errorBody)
+        let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
+        let result = try await makeManager().uploadForeground(makeRawRequest(file: file))
+        XCTAssertEqual(result.failure, .httpStatus(403))
+        XCTAssertEqual(result.responseBody, errorBody)
+    }
+
+    // MARK: Empty success body after a relaunch (persisted job)
+
+    func testJobKeepsTheRequestsEmptyBodyRuleThroughTheStore() throws {
+        let file = try makeFile("clip.mp4", contents: "VIDEO")
+        let store = FileUploadJobStore(directory: storeDirectory)
+        store.upsert(UploadJob(request: makeRawRequest(file: file, id: "raw"), bodyFileName: "raw.multipart"))
+        store.upsert(UploadJob(request: makeRequest(file: file, id: "multipart"), bodyFileName: "multipart.multipart"))
+        store.upsert(UploadJob(request: makeRequest(file: file, id: "opted-in", acceptsEmptyResponseBody: true), bodyFileName: nil))
+
+        let reloaded = FileUploadJobStore(directory: storeDirectory).loadJobs()
+        XCTAssertEqual(reloaded.first { $0.id == "raw" }?.acceptsEmptyResponseBody, true)
+        XCTAssertEqual(reloaded.first { $0.id == "raw" }?.metadata, ["clip": "clip.mp4"])
+        XCTAssertEqual(reloaded.first { $0.id == "multipart" }?.acceptsEmptyResponseBody, false)
+        XCTAssertEqual(reloaded.first { $0.id == "opted-in" }?.acceptsEmptyResponseBody, true)
+    }
+
+    /// `upload-jobs.json` as 3.0.0 wrote it, before `acceptsEmptyResponseBody` existed.
+    private func writeJobsFileFrom300() throws {
+        let json = """
+        [
+          {"id":"old","metadata":{"date":"2026-10-12"},"bodyFileName":"old.multipart","createdAt":"2026-11-23T10:00:00Z"},
+          {"id":"old-foreground","metadata":{},"createdAt":"2026-11-23T10:05:00Z"}
+        ]
+        """
+        try FileManager.default.createDirectory(at: storeDirectory, withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: storeDirectory.appendingPathComponent("upload-jobs.json"))
+    }
+
+    func testJobsStoredBy300StillDecode() throws {
+        try writeJobsFileFrom300()
+        let jobs = FileUploadJobStore(directory: storeDirectory).loadJobs()
+
+        XCTAssertEqual(jobs.map(\.id), ["old", "old-foreground"])
+        let old = try XCTUnwrap(jobs.first)
+        XCTAssertEqual(old.metadata, ["date": "2026-10-12"])
+        XCTAssertEqual(old.bodyFileName, "old.multipart")
+        XCTAssertEqual(old.createdAt, ISO8601DateFormatter().date(from: "2026-11-23T10:00:00Z"))
+        XCTAssertNil(old.acceptsEmptyResponseBody)
+        XCTAssertNil(jobs.last?.bodyFileName)
+    }
+
+    func testBackgroundRawUploadFinishedAfterRelaunchSucceedsOnEmpty200() throws {
+        // First launch: the job is stored when the transfer starts.
+        let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
+        FileUploadJobStore(directory: storeDirectory)
+            .upsert(UploadJob(request: makeRawRequest(file: file, id: "clip"), bodyFileName: "clip.multipart"))
+
+        // Relaunch: a new manager on the same storage gets the task's completion.
+        let manager = makeManager()
+        let box = UploadResultBox()
+        manager.setFinishHandler { box.append($0) }
+        manager.completeBackground(id: "clip", statusCode: 200, responseBody: nil, bytesSent: 11, bytesExpected: 11, error: nil)
+
+        let result = try XCTUnwrap(box.results.first)
+        XCTAssertEqual(box.results.count, 1)
+        XCTAssertTrue(result.isSuccess)
+        XCTAssertEqual(result.statusCode, 200)
+        XCTAssertEqual(result.metadata["clip"], "clip.mp4")
+        XCTAssertTrue(manager.pendingJobs().isEmpty)
+        let stored = manager.unacknowledgedResults()
+        XCTAssertEqual(stored.map(\.id), ["clip"])
+        XCTAssertEqual(stored.first?.isSuccess, true)
+    }
+
+    func testBackgroundMultipartUploadStillNeedsAResponseBody() throws {
+        let file = try makeFile("day.zip", contents: "Z")
+        FileUploadJobStore(directory: storeDirectory)
+            .upsert(UploadJob(request: makeRequest(file: file, id: "day"), bodyFileName: "day.multipart"))
+
+        let manager = makeManager()
+        manager.completeBackground(id: "day", statusCode: 200, responseBody: nil, bytesSent: 9, bytesExpected: 9, error: nil)
+
+        XCTAssertEqual(manager.unacknowledgedResults().first?.failure, .missingResponse)
+    }
+
+    func testBackgroundRawUploadKeepsTheFullSendAndStatusGates() throws {
+        let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
+        let store = FileUploadJobStore(directory: storeDirectory)
+        store.upsert(UploadJob(request: makeRawRequest(file: file, id: "cut-short"), bodyFileName: nil))
+        store.upsert(UploadJob(request: makeRawRequest(file: file, id: "expired"), bodyFileName: nil))
+
+        let manager = makeManager()
+        manager.completeBackground(id: "cut-short", statusCode: 200, responseBody: nil, bytesSent: 4, bytesExpected: 11, error: nil)
+        manager.completeBackground(id: "expired", statusCode: 403, responseBody: nil, bytesSent: 11, bytesExpected: 11, error: nil)
+
+        let results = manager.unacknowledgedResults()
+        XCTAssertEqual(results.first { $0.id == "cut-short" }?.failure, .incompleteSend(sent: 4, expected: 11))
+        XCTAssertEqual(results.first { $0.id == "expired" }?.failure, .httpStatus(403))
+    }
+
+    func testBackgroundResultForAJobStoredBy300KeepsTheOldRule() throws {
+        try writeJobsFileFrom300()
+        let manager = makeManager()
+        manager.completeBackground(id: "old", statusCode: 200, responseBody: nil, bytesSent: 9, bytesExpected: 9, error: nil)
+        manager.completeBackground(id: "old-foreground", statusCode: 200, responseBody: Data("{}".utf8), bytesSent: 9, bytesExpected: 9, error: nil)
+
+        let results = manager.unacknowledgedResults()
+        XCTAssertEqual(results.first { $0.id == "old" }?.failure, .missingResponse)
+        XCTAssertEqual(results.first { $0.id == "old" }?.metadata, ["date": "2026-10-12"])
+        XCTAssertEqual(results.first { $0.id == "old-foreground" }?.isSuccess, true)
+        XCTAssertTrue(manager.pendingJobs().isEmpty)
+    }
+
+    // MARK: Background start that does not get to run
+
+    func testFailedBackgroundStartLeavesNoBodyFile() async throws {
+        let manager = makeManager()
+        let missing = directory.appendingPathComponent("gone.zip")
+        let request = makeRequest(file: missing, id: "broken")
+
+        do {
+            _ = try await manager.prepareBackgroundStart(request)
+            XCTFail("expected the body writer to fail")
+        } catch {}
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: manager.bodyFileURL(forJobId: "broken").path))
+    }
+
+    /// Queues a background start behind a foreground upload that never finishes, cancels it while it
+    /// waits for the upload slot, and returns whether its body file is still there.
+    private func bodyFileExistsAfterCancellingAQueuedBackgroundStart(storingJobFirst: Bool) async throws -> Bool {
+        let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
+        let manager = makeManager(protocolClass: HangingUploadProtocol.self)
+        let bodyURL = manager.bodyFileURL(forJobId: "queued")
+        if storingJobFirst {
+            FileUploadJobStore(directory: storeDirectory)
+                .upsert(UploadJob(id: "queued", metadata: [:], bodyFileName: bodyURL.lastPathComponent))
+        }
+
+        let inFlight = expectation(description: "the foreground upload holds the slot")
+        HangingUploadProtocol.setOnStart { inFlight.fulfill() }
+        defer { HangingUploadProtocol.setOnStart(nil) }
+        let runningRequest = makeRawRequest(file: file, id: "running")
+        let running = Task { try await manager.uploadForeground(runningRequest) }
+        await fulfillment(of: [inFlight], timeout: 10)
+
+        let queuedRequest = makeRawRequest(file: file, id: "queued")
+        let queued = Task { try await manager.prepareBackgroundStart(queuedRequest) }
+        var waited = 0
+        while !FileManager.default.fileExists(atPath: bodyURL.path), waited < 500 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+            waited += 1
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bodyURL.path), "the body is written before the wait")
+
+        queued.cancel()
+        do {
+            _ = try await queued.value
+            XCTFail("expected CancellationError")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let exists = FileManager.default.fileExists(atPath: bodyURL.path)
+
+        manager.cancelForegroundUploads()
+        _ = await running.result
+        return exists
+    }
+
+    func testCancelledBackgroundStartLeavesNoBodyFile() async throws {
+        let exists = try await bodyFileExistsAfterCancellingAQueuedBackgroundStart(storingJobFirst: false)
+        XCTAssertFalse(exists)
+    }
+
+    func testCancelledBackgroundStartKeepsTheBodyOfAStoredJobWithTheSameId() async throws {
+        let exists = try await bodyFileExistsAfterCancellingAQueuedBackgroundStart(storingJobFirst: true)
+        XCTAssertTrue(exists)
     }
 }

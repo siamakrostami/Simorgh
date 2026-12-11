@@ -30,15 +30,16 @@ public struct UploadFilePart: Sendable, Equatable {
 
 /// A raw (non-multipart) request body read from a file, starting at `offset`.
 ///
-/// Used for protocols that send the file bytes as the whole body, such as a tus `PATCH`
-/// (`Content-Type: application/offset+octet-stream`). A non-zero `offset` sends only the tail of the file,
-/// which resumes a partially uploaded file. A `length` sends at most that many bytes from `offset`, so a
-/// large file can go up in chunks that fit a proxy's request size limit.
+/// Used for protocols that send the file bytes as the whole body, such as an S3 presigned `PUT` or a tus
+/// `PATCH` (`Content-Type: application/offset+octet-stream`). A non-zero `offset` sends only the tail of
+/// the file, which resumes a partially uploaded file. A `length` sends at most that many bytes from
+/// `offset`, so a large file can go up in chunks that fit a proxy's request size limit.
 public struct UploadRawBody: Sendable, Equatable {
     public let fileURL: URL
     public let offset: Int64
     /// Maximum number of bytes to send from `offset`. `nil` sends everything to the end of the file.
     public let length: Int64?
+    /// Sent as the request's `Content-Type`. It replaces a `Content-Type` set on `UploadRequest.urlRequest`.
     public let contentType: String
 
     public init(
@@ -70,6 +71,12 @@ public struct UploadRequest: Sendable {
     public var rawBody: UploadRawBody?
     /// Free-form values stored with the job (device id, date, checksum, ...) and returned with the result.
     public var metadata: [String: String]
+    /// Whether a 2xx response with an empty body counts as a success.
+    ///
+    /// `nil` (the default) decides by the kind of body: `true` for a `rawBody` upload (an S3 presigned
+    /// `PUT` answers `200 OK` with no body), `false` for a multipart upload, where the server is expected
+    /// to answer with a body. Set it to override either default. `204 No Content` succeeds in every case.
+    public var acceptsEmptyResponseBody: Bool?
 
     public init(
         id: String = UUID().uuidString,
@@ -77,7 +84,8 @@ public struct UploadRequest: Sendable {
         textParts: [UploadTextPart] = [],
         fileParts: [UploadFilePart] = [],
         rawBody: UploadRawBody? = nil,
-        metadata: [String: String] = [:]
+        metadata: [String: String] = [:],
+        acceptsEmptyResponseBody: Bool? = nil
     ) {
         self.id = id
         self.urlRequest = urlRequest
@@ -85,6 +93,12 @@ public struct UploadRequest: Sendable {
         self.fileParts = fileParts
         self.rawBody = rawBody
         self.metadata = metadata
+        self.acceptsEmptyResponseBody = acceptsEmptyResponseBody
+    }
+
+    /// The empty-body rule this request is evaluated with: the explicit value, or the default for its body.
+    var resolvedAcceptsEmptyResponseBody: Bool {
+        acceptsEmptyResponseBody ?? (rawBody != nil)
     }
 }
 
@@ -97,12 +111,36 @@ public struct UploadJob: Codable, Sendable, Equatable {
     /// Multipart body file name inside the manager's storage directory, kept until the job finishes.
     public var bodyFileName: String?
     public let createdAt: Date
+    /// Whether a 2xx response with an empty body counts as a success for this job. Taken from the request
+    /// when the job is created and stored with it, so the same rule applies to a result that arrives after
+    /// a relaunch. `nil` in a job stored by 3.0.0 or earlier, and treated as `false`.
+    ///
+    /// A background result is evaluated with the job the `UploadJobStore` returns, so a custom store has
+    /// to keep this value.
+    public let acceptsEmptyResponseBody: Bool?
 
-    public init(id: String, metadata: [String: String], bodyFileName: String?, createdAt: Date = Date()) {
+    public init(
+        id: String,
+        metadata: [String: String],
+        bodyFileName: String?,
+        createdAt: Date = Date(),
+        acceptsEmptyResponseBody: Bool? = nil
+    ) {
         self.id = id
         self.metadata = metadata
         self.bodyFileName = bodyFileName
         self.createdAt = createdAt
+        self.acceptsEmptyResponseBody = acceptsEmptyResponseBody
+    }
+
+    /// The job for `request`, with the request's empty-body rule resolved.
+    init(request: UploadRequest, bodyFileName: String?) {
+        self.init(
+            id: request.id,
+            metadata: request.metadata,
+            bodyFileName: bodyFileName,
+            acceptsEmptyResponseBody: request.resolvedAcceptsEmptyResponseBody
+        )
     }
 }
 
@@ -112,7 +150,8 @@ public struct UploadJob: Codable, Sendable, Equatable {
 public enum UploadFailure: Error, Equatable, Sendable, Codable, LocalizedError {
     /// URLSession reported an error (network, timeout, cancel).
     case transport(String)
-    /// No HTTP response, or a success status without a response body.
+    /// No HTTP response, or a success status without a response body on a request that needs one
+    /// (see `UploadRequest.acceptsEmptyResponseBody`).
     case missingResponse
     case httpStatus(Int)
     /// The task finished before the whole request body was sent.
