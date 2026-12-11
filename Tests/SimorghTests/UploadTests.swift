@@ -548,6 +548,49 @@ final class UploadTests: XCTestCase {
         XCTAssertNil(jobs.last?.bodyFileName)
     }
 
+    /// `upload-jobs.json` as 3.0.1 wrote it. 3.1.0 adds nothing to a stored job.
+    func testJobsStoredBy301StillDecode() throws {
+        let json = """
+        [
+          {"id":"clip","metadata":{"clip":"clip.mp4"},"bodyFileName":"clip.multipart","createdAt":"2026-12-11T09:30:00Z","acceptsEmptyResponseBody":true},
+          {"id":"day","metadata":{},"bodyFileName":"day.multipart","createdAt":"2026-12-11T09:31:00Z","acceptsEmptyResponseBody":false}
+        ]
+        """
+        try FileManager.default.createDirectory(at: storeDirectory, withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: storeDirectory.appendingPathComponent("upload-jobs.json"))
+
+        let jobs = FileUploadJobStore(directory: storeDirectory).loadJobs()
+
+        XCTAssertEqual(jobs, [
+            UploadJob(
+                id: "clip",
+                metadata: ["clip": "clip.mp4"],
+                bodyFileName: "clip.multipart",
+                createdAt: try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-11T09:30:00Z")),
+                acceptsEmptyResponseBody: true
+            ),
+            UploadJob(
+                id: "day",
+                metadata: [:],
+                bodyFileName: "day.multipart",
+                createdAt: try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-11T09:31:00Z")),
+                acceptsEmptyResponseBody: false
+            )
+        ])
+
+        // A job a request with a priority is stored as has the same shape, so 3.0.1 can read it back.
+        let file = try makeFile("clip.mp4", contents: "VIDEO")
+        var request = makeRawRequest(file: file, id: "new")
+        request.priority = URLSessionTask.highPriority
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let stored = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoder.encode(UploadJob(request: request, bodyFileName: "new.multipart")))
+                as? [String: Any]
+        )
+        XCTAssertEqual(Set(stored.keys), ["id", "metadata", "bodyFileName", "createdAt", "acceptsEmptyResponseBody"])
+    }
+
     func testBackgroundRawUploadFinishedAfterRelaunchSucceedsOnEmpty200() throws {
         // First launch: the job is stored when the transfer starts.
         let file = try makeFile("clip.mp4", contents: "VIDEO-BYTES")
